@@ -1,9 +1,9 @@
 name: Run Telegram Repacker Bot
 
 on:
-  schedule:
+  # schedule:
     # Restart every 5 hours to stay inside the 6-hour job execution limit.
-    - cron: '0 */5 * * *'
+    # - cron: '0 */5 * * *'
   workflow_dispatch:
 
 # Only one bot instance may poll Telegram at a time. A fresh run cancels the
