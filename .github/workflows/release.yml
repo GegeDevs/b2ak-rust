@@ -1,7 +1,7 @@
 name: Release
 
 # Tag pushes are the normal release path:
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v0.2.0 && git push origin v0.2.0
 #
 # The manual trigger can publish the same tag without pushing it first; the
 # release step creates the tag on the selected commit when it does not exist.
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to release (e.g. v0.1.0). Must match Cargo.toml.'
+        description: 'Version to release (e.g. v0.2.0). Must match Cargo.toml.'
         required: true
         type: string
 
@@ -24,8 +24,6 @@ concurrency:
 
 permissions:
   contents: write
-  # Allows the release job to dispatch the Docker Hub workflow.
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -93,12 +91,24 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-musl
+            binary: b2ak
+            archive: tar.gz
           - arch: aarch64
             target: aarch64-unknown-linux-musl
+            binary: b2ak
+            archive: tar.gz
           - arch: armv7
             target: armv7-unknown-linux-musleabihf
+            binary: b2ak
+            archive: tar.gz
           - arch: i686
             target: i686-unknown-linux-musl
+            binary: b2ak
+            archive: tar.gz
+          - arch: windows-x86_64
+            target: x86_64-pc-windows-gnu
+            binary: b2ak.exe
+            archive: zip
 
     steps:
       - name: Checkout Repository
@@ -130,27 +140,36 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
           TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
 
-          binary="target/$TARGET/release/b2ak"
-          test -x "$binary"
+          binary="target/$TARGET/release/$BINARY"
+          test -f "$binary"
           file "$binary"
 
           stage="$(mktemp -d)"
-          install -m 0755 "$binary" "$stage/b2ak"
+          install -m 0755 "$binary" "$stage/$BINARY"
           cp README.md .env.example "$stage/"
 
           mkdir -p dist
-          archive="dist/b2ak-$VERSION-linux-$ARCH.tar.gz"
-          tar -czf "$archive" -C "$stage" b2ak README.md .env.example
-          tar -tzf "$archive"
+          name="b2ak-$VERSION-$( [[ "$ARCH" == windows-* ]] && echo "$ARCH" || echo "linux-$ARCH" )"
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            (cd "$stage" && zip -q -r "$GITHUB_WORKSPACE/dist/$name.zip" .)
+            unzip -l "dist/$name.zip"
+          else
+            tar -czf "dist/$name.tar.gz" -C "$stage" "$BINARY" README.md .env.example
+            tar -tzf "dist/$name.tar.gz"
+          fi
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
           name: b2ak-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -169,7 +188,7 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish release
@@ -182,9 +201,10 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/SHA256SUMS
           body: |
-            Static Linux builds of the Telegram `boot.img` → AnyKernel bot.
+            Static CLI builds of `b2ak`, the `boot.img` → AnyKernel zip converter.
 
             ## Downloads
 
@@ -194,43 +214,24 @@ jobs:
             | aarch64 / arm64 | `aarch64-unknown-linux-musl` | `b2ak-${{ needs.prepare.outputs.version }}-linux-aarch64.tar.gz` |
             | armv7 / armhf | `armv7-unknown-linux-musleabihf` | `b2ak-${{ needs.prepare.outputs.version }}-linux-armv7.tar.gz` |
             | i686 / x86 | `i686-unknown-linux-musl` | `b2ak-${{ needs.prepare.outputs.version }}-linux-i686.tar.gz` |
+            | Windows x86_64 | `x86_64-pc-windows-gnu` | `b2ak-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` |
 
-            Each archive contains the statically linked `b2ak` binary, `README.md`
-            and `.env.example`.
+            Each archive contains the `b2ak` binary, `README.md` and `.env.example`.
 
             ## Install
 
             ```bash
             tar -xzf b2ak-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz
-            cp .env.example .env
-            $EDITOR .env
-            ./b2ak
+            ./b2ak boot.img -o AnyKernel_Flashable.zip
             ```
 
-            The bot needs `git` and `ca-certificates` at runtime. `magiskboot` is
-            downloaded from the latest Magisk APK on first use and cached in
-            `WORKSPACE_DIR`.
+            `git` is required on PATH. `magiskboot` is downloaded from the latest
+            Magisk APK on first use and cached in `WORKSPACE_DIR`. The APK only
+            ships Android binaries: on Windows, pass your own magiskboot via
+            `MAGISKBOOT_PATH`.
 
             ## Verify checksums
 
             ```bash
             sha256sum -c SHA256SUMS
             ```
-
-  docker:
-    name: Trigger Docker Hub build
-    needs: [prepare, release]
-    runs-on: ubuntu-latest
-    steps:
-      # Releases published with GITHUB_TOKEN do not trigger `on: release`
-      # workflows. Dispatching the run explicitly works because
-      # `workflow_dispatch` is exempt from that restriction.
-      - name: Dispatch Docker Hub workflow
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          gh workflow run docker.yml \
-            --repo "$GITHUB_REPOSITORY" \
-            -f version="$VERSION"

@@ -1,126 +1,143 @@
-mod bot;
 mod config;
+mod fetch;
 mod gofile;
 mod magiskboot;
 mod repack;
-mod usage;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use grammers_client::sender::UpdatesConfiguration;
-use grammers_client::{Client, SenderPool};
-use grammers_session::storages::SqliteSession;
-use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use anyhow::{bail, Context, Result};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
-use crate::usage::UsageStore;
+
+const USAGE: &str = "\
+b2ak - turn an Android boot.img into an AnyKernel flashable zip
+
+USAGE:
+    b2ak <boot.img | url> [-o OUTPUT.zip] [-p PASSWORD]
+
+ARGS:
+    <input>              Local boot.img path, a direct http(s) link, or a
+                         gofile.io link (https://gofile.io/d/<id>)
+    -o, --output <PATH>  Where to write the zip (default: AnyKernel_Flashable.zip)
+    -p, --password <PW>  Password for password-protected gofile.io content
+    -h, --help           Print this help
+    -V, --version        Print the version
+
+ENVIRONMENT:
+    ANYKERNEL_REPO       AnyKernel3 repository (default: osm0sis/AnyKernel3)
+    ANYKERNEL_BRANCH     Branch to clone (default: master)
+    GF_TOKEN             gofile.io account token (optional)
+    GF_TIMEOUT           gofile.io timeout in seconds (default: 15)
+    GOFILE_WT_SALT       Override the gofile website-token salt (optional)
+    WORKSPACE_DIR        Cache dir for magiskboot and temp files (default: .)
+    MAGISKBOOT_PATH      Cached magiskboot binary (default: $WORKSPACE_DIR/magiskboot)
+    RUST_LOG             trace, debug, info, warn, error (default: info)
+
+Requires git on PATH. magiskboot is downloaded from the latest Magisk APK on
+first use; the APK ships Android binaries only, so on Windows pass a working
+binary via MAGISKBOOT_PATH.
+";
+
+struct Args {
+    input: Option<String>,
+    output: Option<PathBuf>,
+    password: Option<String>,
+    help: bool,
+    version: bool,
+}
+
+impl Args {
+    fn parse() -> Result<Self> {
+        let mut args = Self {
+            input: None,
+            output: None,
+            password: None,
+            help: false,
+            version: false,
+        };
+        let mut items = std::env::args().skip(1);
+        while let Some(item) = items.next() {
+            match item.as_str() {
+                "-h" | "--help" => args.help = true,
+                "-V" | "--version" => args.version = true,
+                "-o" | "--output" => args.output = value(&mut items, &item)?.into(),
+                "-p" | "--password" => args.password = Some(value(&mut items, &item)?),
+                other if other.starts_with('-') => bail!("unknown option: {other}"),
+                other => {
+                    if args.input.replace(other.to_string()).is_some() {
+                        bail!("only one input is accepted");
+                    }
+                }
+            }
+        }
+        Ok(args)
+    }
+}
+
+fn value(items: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    items
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
+}
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     dotenvy::dotenv().ok();
     init_tracing();
-
-    let config = Arc::new(Config::from_env().context("invalid configuration")?);
-
-    info!("Workspace: {}", config.workspace_dir.display());
-
-    if let Err(err) = magiskboot::ensure(&config.magiskboot_path, &config.workspace_dir).await {
-        warn!("Could not prepare magiskboot at startup (will retry per job): {err:#}");
+    if let Err(err) = run().await {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
     }
+}
 
-    info!(
-        "Opening Telegram session at {}",
-        config.session_path.display()
-    );
-    let session = Arc::new(
-        SqliteSession::open(&config.session_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to open the session database {}",
-                    config.session_path.display()
-                )
-            })?,
-    );
-
-    let SenderPool {
-        runner,
-        handle,
-        updates,
-    } = SenderPool::new(session, config.api_id);
-    let runner_task = tokio::spawn(runner.run());
-    let client = Client::new(handle.clone());
-
-    if client.is_authorized().await? {
-        info!("Existing Telegram session is already authorized");
-    } else {
-        let me = client
-            .bot_sign_in(&config.bot_token, &config.api_hash)
-            .await
-            .context("failed to sign in as the Telegram bot")?;
-        info!("Signed in as bot (id {})", me.id());
+async fn run() -> Result<()> {
+    let args = Args::parse()?;
+    if args.help {
+        print!("{USAGE}");
+        return Ok(());
     }
-
-    let mut updates = client
-        .stream_updates(updates, UpdatesConfiguration { catch_up: false })
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to start the Telegram update stream: {err}"))?;
-
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .context("failed to build the HTTP client")?;
-
-    let state = Arc::new(bot::AppState {
-        client,
-        usage: UsageStore::new(config.usage_path.clone()),
-        http,
-        semaphore: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
-        config,
-    });
-
-    info!("Bot is running. Send /start in Telegram to begin.");
-    let result = tokio::select! {
-        result = bot::run(state, &mut updates) => result,
-        _ = shutdown_signal() => {
-            info!("Shutdown signal received");
-            Ok(())
+    if args.version {
+        println!("b2ak {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let input = match args.input {
+        Some(input) => input,
+        None => {
+            eprint!("{USAGE}");
+            bail!("no input given");
         }
     };
 
-    handle.quit();
-    runner_task.abort();
-    result
-}
+    let config = Config::from_env()?;
+    let output = args
+        .output
+        .unwrap_or_else(|| PathBuf::from("AnyKernel_Flashable.zip"));
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
+    let temp_dir = tempfile::Builder::new()
+        .prefix("b2ak-")
+        .tempdir_in(&config.workspace_dir)
+        .context("failed to create a temporary workspace")?;
+    let boot_path = temp_dir.path().join("boot.img");
 
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(err) => {
-                warn!("Could not install the SIGTERM handler: {err}");
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
-
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        }
+    if input.starts_with("http://") || input.starts_with("https://") {
+        fetch::download(
+            &input,
+            &boot_path,
+            args.password.as_deref(),
+            &config,
+        )
+        .await
+        .with_context(|| format!("could not download {input}"))?;
+    } else {
+        std::fs::copy(&input, &boot_path)
+            .with_context(|| format!("failed to read {input}"))?;
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    let written = repack::process(&config, temp_dir.path(), &output).await?;
+    println!("{}", written.display());
+    Ok(())
 }
 
 fn init_tracing() {

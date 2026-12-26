@@ -1,10 +1,8 @@
 use std::fs::{File, Metadata};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use grammers_client::message::InputMessage;
-use grammers_client::Client;
 use tokio::process::Command;
 use tracing::{info, warn};
 use zip::write::SimpleFileOptions;
@@ -13,20 +11,11 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::config::Config;
 use crate::magiskboot;
 
-/// Runs the full boot.img -> AnyKernel zip pipeline and delivers the result.
-///
-/// The caller owns `temp_dir` and is responsible for deleting it afterwards
-/// (in practice it is a `tempfile::TempDir` that cleans itself up on drop).
-pub async fn process(
-    client: &Client,
-    config: &Config,
-    message: &grammers_client::message::Message,
-    temp_dir: &Path,
-    status: &grammers_client::message::Message,
-    remaining: u32,
-    show_remaining: bool,
-) -> Result<()> {
-    edit_status(status, "🔧 Verifying magiskboot tool...").await;
+/// Runs the full boot.img -> AnyKernel zip pipeline and writes the flashable
+/// zip to `output`. `temp_dir` must already contain `boot.img`; its contents
+/// are scratch space and may be modified.
+pub async fn process(config: &Config, temp_dir: &Path, output: &Path) -> Result<PathBuf> {
+    info!("Verifying magiskboot tool...");
 
     magiskboot::ensure(&config.magiskboot_path, &config.workspace_dir)
         .await
@@ -37,7 +26,7 @@ pub async fn process(
         bail!("Boot image was not found in the temporary workspace.");
     }
 
-    edit_status(status, "📦 Unpacking boot image...").await;
+    info!("Unpacking boot image...");
     let unpack = Command::new(&config.magiskboot_path)
         .arg("unpack")
         .arg("boot.img")
@@ -72,7 +61,7 @@ pub async fn process(
         .await
         .context("failed to rename the extracted kernel to Image")?;
 
-    edit_status(status, "🗂️ Cloning AnyKernel repository...").await;
+    info!("Cloning AnyKernel repository...");
     let anykernel_dir = temp_dir.join("AnyKernel");
     let clone = Command::new("git")
         .arg("clone")
@@ -116,44 +105,26 @@ pub async fn process(
         Err(err) => warn!("Failed to remove {}: {err}", git_dir.display()),
     }
 
-    edit_status(status, "🤐 Creating flashable zip archive...").await;
-    let zip_path = temp_dir.join("AnyKernel_Flashable.zip");
+    info!("Creating flashable zip archive...");
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
     let archive_source = anykernel_dir.clone();
-    let archive_dest = zip_path.clone();
+    let archive_dest = output.to_path_buf();
     tokio::task::spawn_blocking(move || create_zip(&archive_source, &archive_dest))
         .await
         .context("zip creation task crashed")?
         .context("failed to package the zip archive")?;
 
-    if !zip_path.exists() {
+    if !output.exists() {
         bail!("Failed to package the zip archive.");
     }
 
-    edit_status(status, "📤 Uploading zip archive...").await;
-    let uploaded = client
-        .upload_file(&zip_path)
-        .await
-        .context("failed to upload the flashable zip to Telegram")?;
-
-    let mut caption = String::from("✅ **AnyKernel Flashable Zip compiled successfully!**");
-    if show_remaining {
-        caption.push_str(&format!("\n📊 *Remaining runs today: {remaining}*"));
-    }
-
-    message
-        .reply(InputMessage::new().markdown(caption).document(uploaded))
-        .await
-        .context("failed to send the flashable zip to the chat")?;
-
-    let _ = status.delete().await;
-    info!("Job completed successfully");
-    Ok(())
-}
-
-async fn edit_status(status: &grammers_client::message::Message, text: &str) {
-    if let Err(err) = status.edit(InputMessage::new().text(text)).await {
-        warn!("Failed to edit the status message: {err}");
-    }
+    info!("Wrote {}", output.display());
+    Ok(output.to_path_buf())
 }
 
 fn create_zip(source: &Path, destination: &Path) -> Result<()> {
