@@ -11,7 +11,12 @@ use crate::gofile;
 
 /// Downloads the boot image named by `url` into `dest`, picking the gofile.io
 /// path when the link points at gofile.io content.
-pub async fn download(url: &str, dest: &Path, password: Option<&str>, config: &Config) -> Result<()> {
+pub async fn download(
+    url: &str,
+    dest: &Path,
+    password: Option<&str>,
+    config: &Config,
+) -> Result<()> {
     if url.contains("gofile.io") && gofile::extract_content_id(url).is_ok() {
         return gofile::download_bootimg(
             url,

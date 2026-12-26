@@ -122,17 +122,11 @@ async fn run() -> Result<()> {
     let boot_path = temp_dir.path().join("boot.img");
 
     if input.starts_with("http://") || input.starts_with("https://") {
-        fetch::download(
-            &input,
-            &boot_path,
-            args.password.as_deref(),
-            &config,
-        )
-        .await
-        .with_context(|| format!("could not download {input}"))?;
+        fetch::download(&input, &boot_path, args.password.as_deref(), &config)
+            .await
+            .with_context(|| format!("could not download {input}"))?;
     } else {
-        std::fs::copy(&input, &boot_path)
-            .with_context(|| format!("failed to read {input}"))?;
+        std::fs::copy(&input, &boot_path).with_context(|| format!("failed to read {input}"))?;
     }
 
     let written = repack::process(&config, temp_dir.path(), &output).await?;
