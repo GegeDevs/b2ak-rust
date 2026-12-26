@@ -109,6 +109,7 @@ jobs:
             target: x86_64-pc-windows-gnu
             binary: b2ak.exe
             archive: zip
+            host_build: true
 
     steps:
       - name: Checkout Repository
@@ -127,12 +128,26 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install cross
+        if: matrix.host_build != true
         uses: taiki-e/install-action@v2
         with:
           tool: cross
 
+      - name: Install mingw toolchain
+        if: matrix.host_build == true
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+
       - name: Build static binary
-        run: cross build --release --locked --target ${{ matrix.target }}
+        env:
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.host_build }}" == "true" ]]; then
+            cargo build --release --locked --target ${{ matrix.target }}
+          else
+            cross build --release --locked --target ${{ matrix.target }}
+          fi
 
       - name: Package release archive
         shell: bash
