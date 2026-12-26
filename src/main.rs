@@ -62,7 +62,7 @@ impl Args {
             match item.as_str() {
                 "-h" | "--help" => args.help = true,
                 "-V" | "--version" => args.version = true,
-                "-o" | "--output" => args.output = value(&mut items, &item)?.into(),
+                "-o" | "--output" => args.output = Some(PathBuf::from(value(&mut items, &item)?)),
                 "-p" | "--password" => args.password = Some(value(&mut items, &item)?),
                 other if other.starts_with('-') => bail!("unknown option: {other}"),
                 other => {

@@ -106,11 +106,12 @@ pub async fn process(config: &Config, temp_dir: &Path, output: &Path) -> Result<
     }
 
     info!("Creating flashable zip archive...");
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let archive_source = anykernel_dir.clone();
     let archive_dest = output.to_path_buf();
