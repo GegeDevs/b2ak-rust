@@ -7,3 +7,4 @@ magisk-*.apk
 usage.json
 usage.json.tmp
 workspace/
+output/
